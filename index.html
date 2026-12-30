@@ -206,6 +206,11 @@
       </button>
 
       <div class="flex items-center gap-1.5 shrink-0">
+        <button id="btn-manual-save" class="btn-press h-8 px-2.5 rounded-lg border border-[var(--border)] bg-[var(--card)] flex items-center gap-1.5 text-xs font-medium text-[var(--foreground)] hover:border-[var(--primary)]" title="今すぐDBに手動セーブ（クラウド接続時は同期も実行）">
+          <span id="save-dot" class="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+          <span class="hidden sm:inline" id="save-label">保存</span>
+          <span class="sm:hidden">保存</span>
+        </button>
         <button id="btn-theme" class="btn-press w-8 h-8 rounded-lg border border-[var(--border)] bg-[var(--card)] flex items-center justify-center text-[var(--muted-foreground)] hover:text-[var(--foreground)]" title="ライト / ダーク切替">
           <span id="theme-icon" class="text-sm">☾</span>
         </button>
@@ -304,13 +309,489 @@
     }
 
     let state = loadState();
+    let stateUpdatedAt = Date.now();
+    try {
+      const mAt = +localStorage.getItem(STORE_KEY + '_at');
+      if (mAt > 0) stateUpdatedAt = mAt;
+    } catch (e) { /* ignore */ }
+
+    // =========================================================================
+    // Local DB (IndexedDB) + Optional Cloud DB (Supabase REST RPC)
+    // =========================================================================
+    const DB_NAME = 'goethe_b1_db';
+    const DB_VERSION = 1;
+    const CLOUD_CFG_KEY = 'goethe_b1_cloud_cfg_v1';
+    const MAX_MANUAL_SNAPS = 20;
+    const MAX_AUTO_SNAPS = 5;
+
+    let dbPromise = null;
+    let dbReady = false;
+    let snapshotsCache = [];
+    let cloudEditOpen = false;
+    let cloudPendingNewer = null; // { data, updatedAt, summary } when remote > local on boot
+    let cloudBusy = false;
+    let lastSaveStatus = 'saved'; // saving | saved | cloud_saved | error
+    let lastLocalSavedAt = stateUpdatedAt || 0;
     let saveTimer = null;
+    let cloudTimer = null;
+
+    function loadCloudCfg() {
+      try {
+        const raw = localStorage.getItem(CLOUD_CFG_KEY);
+        if (raw) {
+          const p = JSON.parse(raw);
+          return {
+            url: String(p.url || '').trim().replace(/\/+$/, ''),
+            anonKey: String(p.anonKey || '').trim(),
+            syncId: String(p.syncId || '').trim(),
+            autoSync: p.autoSync !== undefined ? !!p.autoSync : true,
+            lastCloudAt: +p.lastCloudAt || 0,
+          };
+        }
+      } catch (e) { /* ignore */ }
+      return { url: '', anonKey: '', syncId: '', autoSync: true, lastCloudAt: 0 };
+    }
+    let cloudCfg = loadCloudCfg();
+
+    function saveCloudCfg() {
+      try { localStorage.setItem(CLOUD_CFG_KEY, JSON.stringify(cloudCfg)); } catch (e) { /* ignore */ }
+      idbPut('meta', { key: 'cloudCfg', value: cloudCfg }).catch(() => {});
+    }
+
+    function isCloudConfigured() {
+      return !!(cloudCfg.url && cloudCfg.anonKey && cloudCfg.syncId && /^https:\/\//i.test(cloudCfg.url));
+    }
+
+    function genSyncId() {
+      const bytes = new Uint8Array(12);
+      if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+      else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+      return 'b1-' + Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function fmtTime(ms) {
+      if (!ms) return '--:--';
+      const d = new Date(ms);
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    }
+
+    function fmtDateTime(ms) {
+      if (!ms) return '未保存';
+      const d = new Date(ms);
+      return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    }
+
+    function stateSummary(stObj) {
+      const cards = (stObj && stObj.cards) || {};
+      const ids = Object.keys(cards);
+      let mastered = 0;
+      for (const id of ids) {
+        const c = cards[id];
+        if (c && (c.interval >= 14 || c.box === 3)) mastered++;
+      }
+      const todayObj = ((stObj && stObj.daily) || {})[TODAY_STR()] || { count: 0 };
+      return {
+        cards: ids.length,
+        mastered,
+        streak: (stObj && stObj.streak) || 0,
+        today: todayObj.count || 0,
+      };
+    }
+
+    function updateSaveBadge(status = lastSaveStatus) {
+      lastSaveStatus = status;
+      const dot = document.getElementById('save-dot');
+      const lbl = document.getElementById('save-label');
+      const btn = document.getElementById('btn-manual-save');
+      if (!dot || !btn) return;
+      if (status === 'saving') {
+        dot.className = 'w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0';
+        if (lbl) lbl.textContent = '保存中';
+        btn.title = 'DBへ自動保存中...';
+      } else if (status === 'error') {
+        dot.className = 'w-2 h-2 rounded-full bg-rose-500 shrink-0';
+        if (lbl) lbl.textContent = '未同期';
+        btn.title = 'クラウド同期に失敗しました（端末DBには保存済み）。タップして再試行';
+      } else if (status === 'cloud_saved') {
+        dot.className = 'w-2 h-2 rounded-full bg-blue-500 shrink-0';
+        if (lbl) lbl.textContent = `☁ ${fmtTime(cloudCfg.lastCloudAt || lastLocalSavedAt)}`;
+        btn.title = `端末DB・クラウドDBに保存済み（${fmtDateTime(cloudCfg.lastCloudAt)}）。タップで手動セーブ`;
+      } else {
+        dot.className = 'w-2 h-2 rounded-full bg-emerald-500 shrink-0';
+        if (lbl) lbl.textContent = lastLocalSavedAt ? `保存 ${fmtTime(lastLocalSavedAt)}` : '保存';
+        btn.title = `端末DBに自動保存済み（${fmtDateTime(lastLocalSavedAt)}）。タップで手動セーブ`;
+      }
+    }
+
+    function openDb() {
+      if (dbPromise) return dbPromise;
+      dbPromise = new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) { reject(new Error('no_idb')); return; }
+        let req;
+        try { req = indexedDB.open(DB_NAME, DB_VERSION); } catch (e) { reject(e); return; }
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains('autosave')) db.createObjectStore('autosave', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('snapshots')) db.createObjectStore('snapshots', { keyPath: 'id', autoIncrement: true });
+          if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
+        };
+        req.onsuccess = () => { dbReady = true; resolve(req.result); };
+        req.onerror = () => reject(req.error || new Error('idb_error'));
+      });
+      return dbPromise;
+    }
+
+    function idbGet(store, key) {
+      return openDb().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(store, 'readonly');
+        const req = tx.objectStore(store).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      }));
+    }
+
+    function idbPut(store, value) {
+      return openDb().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(store, 'readwrite');
+        const req = tx.objectStore(store).put(value);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      }));
+    }
+
+    function idbDelete(store, key) {
+      return openDb().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(store, 'readwrite');
+        const req = tx.objectStore(store).delete(key);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      }));
+    }
+
+    function idbGetAll(store) {
+      return openDb().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(store, 'readonly');
+        const req = tx.objectStore(store).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      }));
+    }
+
+    async function refreshSnapshotsCache() {
+      try {
+        const all = await idbGetAll('snapshots');
+        all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        snapshotsCache = all;
+      } catch (e) {
+        snapshotsCache = [];
+      }
+      return snapshotsCache;
+    }
+
+    async function createSnapshot(type = 'manual', customName = '') {
+      const now = Date.now();
+      const label = (customName || '').trim() || (type === 'auto' ? `自動セーブ ${TODAY_STR()}` : `手動セーブ ${fmtDateTime(now)}`);
+      const rec = {
+        name: label,
+        type,
+        createdAt: now,
+        summary: stateSummary(state),
+        data: JSON.parse(JSON.stringify(state)),
+      };
+      await idbPut('snapshots', rec);
+      // Prune old snapshots cleanly per type
+      const all = await refreshSnapshotsCache();
+      const manuals = all.filter(s => s.type === 'manual');
+      const autos = all.filter(s => s.type === 'auto');
+      for (const old of manuals.slice(MAX_MANUAL_SNAPS)) await idbDelete('snapshots', old.id);
+      for (const old of autos.slice(MAX_AUTO_SNAPS)) await idbDelete('snapshots', old.id);
+      await refreshSnapshotsCache();
+      return rec;
+    }
+
+    async function restoreSnapshot(snapId) {
+      const rec = await idbGet('snapshots', snapId);
+      if (!rec || !rec.data || typeof rec.data.cards !== 'object') {
+        toast('セーブデータの読み込みに失敗しました');
+        return false;
+      }
+      state = { ...loadState(), ...rec.data };
+      stateUpdatedAt = Date.now();
+      await flushLocalSave();
+      updateHeaderStats();
+      render();
+      toast(`「${rec.name}」から復元しました`);
+      if (isCloudConfigured() && cloudCfg.autoSync) scheduleCloudPush();
+      return true;
+    }
+
+    async function deleteSnapshot(snapId) {
+      await idbDelete('snapshots', snapId);
+      await refreshSnapshotsCache();
+      if (currentTab === 'stats') render();
+      toast('セーブスロットを削除しました');
+    }
+
+    async function flushLocalSave() {
+      const now = Date.now();
+      stateUpdatedAt = now;
+      lastLocalSavedAt = now;
+      try {
+        localStorage.setItem(STORE_KEY, JSON.stringify(state));
+        localStorage.setItem(STORE_KEY + '_at', String(now));
+      } catch (e) { /* ignore */ }
+      try {
+        await idbPut('autosave', { id: 'current', data: state, updatedAt: now, summary: stateSummary(state) });
+        if (isCloudConfigured() && cloudCfg.lastCloudAt >= now - 1500) updateSaveBadge('cloud_saved');
+        else updateSaveBadge('saved');
+      } catch (e) {
+        updateSaveBadge('saved');
+      }
+    }
+
     function saveState() {
+      stateUpdatedAt = Date.now();
+      updateSaveBadge('saving');
       if (saveTimer) clearTimeout(saveTimer);
       saveTimer = setTimeout(() => {
-        try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
-      }, 120);
+        saveTimer = null;
+        flushLocalSave();
+      }, 180);
+      if (isCloudConfigured() && cloudCfg.autoSync) scheduleCloudPush();
     }
+
+    function scheduleCloudPush() {
+      if (cloudTimer) clearTimeout(cloudTimer);
+      cloudTimer = setTimeout(() => {
+        cloudTimer = null;
+        pushToCloud(true);
+      }, 2400);
+    }
+
+    async function sha256Hex(str) {
+      const enc = new TextEncoder().encode(str);
+      if (window.crypto && window.crypto.subtle) {
+        const buf = await crypto.subtle.digest('SHA-256', enc);
+        return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+      }
+      // Simple deterministic fallback (only for non-HTTPS file:// testing)
+      let h = 5381;
+      for (let i = 0; i < enc.length; i++) h = ((h << 5) + h) ^ enc[i];
+      return 'fb_' + (h >>> 0).toString(16);
+    }
+
+    function supabaseHeaders() {
+      return {
+        'Content-Type': 'application/json',
+        'apikey': cloudCfg.anonKey,
+        'Authorization': `Bearer ${cloudCfg.anonKey}`,
+      };
+    }
+
+    async function supabaseRpc(fnName, body) {
+      const res = await fetch(`${cloudCfg.url}/rest/v1/rpc/${fnName}`, {
+        method: 'POST',
+        headers: supabaseHeaders(),
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status}${txt ? ': ' + txt.slice(0, 120) : ''}`);
+      }
+      const text = await res.text();
+      return text ? JSON.parse(text) : null;
+    }
+
+    async function pushToCloud(silent = false) {
+      if (!isCloudConfigured() || cloudBusy) return false;
+      cloudBusy = true;
+      updateSaveBadge('saving');
+      try {
+        const keyHash = await sha256Hex(cloudCfg.syncId);
+        const payload = { ...state, _updatedAt: stateUpdatedAt || Date.now() };
+        await supabaseRpc('save_b1_progress', { p_key: keyHash, p_data: payload });
+        cloudCfg.lastCloudAt = Date.now();
+        cloudPendingNewer = null;
+        saveCloudCfg();
+        updateSaveBadge('cloud_saved');
+        if (!silent) toast(`☁ クラウドDBに保存しました（${fmtTime(cloudCfg.lastCloudAt)}）`);
+        if (currentTab === 'stats') render();
+        return true;
+      } catch (err) {
+        updateSaveBadge('error');
+        if (!silent) toast(`クラウド保存失敗（端末DBは保存済み）: ${err.message}`);
+        return false;
+      } finally {
+        cloudBusy = false;
+      }
+    }
+
+    async function pullFromCloud(silentCheck = false) {
+      if (!isCloudConfigured()) return false;
+      if (!silentCheck) cloudBusy = true;
+      try {
+        const keyHash = await sha256Hex(cloudCfg.syncId);
+        const res = await supabaseRpc('load_b1_progress', { p_key: keyHash });
+        if (!res || !res.data || typeof res.data.cards !== 'object') {
+          if (!silentCheck) toast('クラウドにまだデータがありません');
+          return false;
+        }
+        const remoteUpdated = res.updated_at ? Date.parse(res.updated_at) : (res.data._updatedAt || 0);
+        const sum = stateSummary(res.data);
+        if (silentCheck) {
+          if (remoteUpdated > (lastLocalSavedAt || 0) + 5000 && sum.cards > 0) {
+            cloudPendingNewer = { data: res.data, updatedAt: remoteUpdated, summary: sum };
+            if (currentTab === 'stats' || currentTab === 'home') render();
+            toast('☁ クラウドに新しい記録があります（「きろく」タブから読込）');
+          }
+          return true;
+        }
+        const localSum = stateSummary(state);
+        const ok = confirm(
+          `クラウドの記録を読み込みますか？\n\n` +
+          `クラウド: ${fmtDateTime(remoteUpdated)}（記録 ${sum.cards}語 / 定着 ${sum.mastered}語 / 連続 ${sum.streak}日）\n` +
+          `この端末: ${fmtDateTime(lastLocalSavedAt)}（記録 ${localSum.cards}語 / 定着 ${localSum.mastered}語 / 連続 ${localSum.streak}日）\n\n` +
+          `※ 上書き前に現在の端末データは自動で履歴に残ります。`
+        );
+        if (!ok) return false;
+        if (localSum.cards > 0) await createSnapshot('auto', `復元前バックアップ ${fmtDateTime(Date.now())}`);
+        const cleanData = { ...res.data };
+        delete cleanData._updatedAt;
+        state = { ...loadState(), ...cleanData };
+        cloudCfg.lastCloudAt = remoteUpdated || Date.now();
+        cloudPendingNewer = null;
+        saveCloudCfg();
+        await flushLocalSave();
+        updateHeaderStats();
+        render();
+        toast('☁ クラウドDBから復元しました！');
+        return true;
+      } catch (err) {
+        if (!silentCheck) toast(`クラウド読込に失敗しました: ${err.message}`);
+        return false;
+      } finally {
+        if (!silentCheck) cloudBusy = false;
+      }
+    }
+
+    async function manualSave(customName = '') {
+      if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+      updateSaveBadge('saving');
+      let localOk = false;
+      try {
+        await flushLocalSave();
+        await createSnapshot('manual', customName);
+        localOk = true;
+      } catch (e) {
+        // Fallback if IndexedDB blocked
+        try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); localOk = true; } catch (_) {}
+      }
+      if (isCloudConfigured()) {
+        const cloudOk = await pushToCloud(true);
+        if (cloudOk) toast(`✓ 端末DB＋クラウドDBに保存しました（${fmtTime(Date.now())}）`);
+        else toast(`端末DBに保存しました（クラウド同期は失敗・あとで再試行）`);
+      } else {
+        toast(localOk ? `✓ DBに保存しました（${fmtTime(Date.now())}）` : '保存に失敗しました');
+      }
+      if (currentTab === 'stats') render();
+    }
+
+    async function initDbAndSync() {
+      try {
+        if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+        const rec = await idbGet('autosave', 'current');
+        const lsAt = +localStorage.getItem(STORE_KEY + '_at') || 0;
+        const lsCards = Object.keys(state.cards || {}).length;
+        if (rec && rec.data && typeof rec.data.cards === 'object') {
+          const idbAt = rec.updatedAt || 0;
+          const idbCards = Object.keys(rec.data.cards || {}).length;
+          if ((idbCards > 0 && lsCards === 0) || idbAt > lsAt + 500) {
+            state = { ...loadState(), ...rec.data };
+            stateUpdatedAt = idbAt;
+            lastLocalSavedAt = idbAt;
+            try {
+              localStorage.setItem(STORE_KEY, JSON.stringify(state));
+              localStorage.setItem(STORE_KEY + '_at', String(idbAt));
+            } catch (e) {}
+            updateHeaderStats();
+            if (currentTab === 'home' || currentTab === 'stats' || currentTab === 'words') render();
+          }
+        } else if (lsCards > 0) {
+          // One-time migration from localStorage -> IndexedDB
+          await flushLocalSave();
+        }
+        // Restore cloud config from IndexedDB if missing from localStorage
+        if (!isCloudConfigured()) {
+          const mc = await idbGet('meta', 'cloudCfg');
+          if (mc && mc.value && mc.value.url) {
+            cloudCfg = { ...cloudCfg, ...mc.value };
+            try { localStorage.setItem(CLOUD_CFG_KEY, JSON.stringify(cloudCfg)); } catch (e) {}
+          }
+        }
+        // Daily automatic checkpoint snapshot (max 1/day, only when user has studied)
+        const lastSnapMeta = await idbGet('meta', 'lastAutoSnapDay');
+        const todayStr = TODAY_STR();
+        if (Object.keys(state.cards || {}).length > 0 && (!lastSnapMeta || lastSnapMeta.value !== todayStr)) {
+          await createSnapshot('auto', `自動セーブ ${todayStr}`);
+          await idbPut('meta', { key: 'lastAutoSnapDay', value: todayStr });
+        }
+        await refreshSnapshotsCache();
+        updateSaveBadge(isCloudConfigured() && cloudCfg.lastCloudAt ? 'cloud_saved' : 'saved');
+        if (currentTab === 'stats') render();
+      } catch (e) {
+        updateSaveBadge('saved');
+      }
+      if (isCloudConfigured() && cloudCfg.autoSync) {
+        pullFromCloud(true);
+      }
+    }
+
+    const SUPABASE_SETUP_SQL = `-- Supabase の SQL Editor で1回だけ実行してください
+create table if not exists public.b1_saves (
+  key_hash text primary key,
+  data jsonb not null,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.b1_saves enable row level security;
+
+-- 一覧取得を禁止し、同期IDを知っている本人だけRPC経由で読み書き可能
+create or replace function public.save_b1_progress(p_key text, p_data jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if length(coalesce(p_key, '')) < 8 then
+    raise exception 'invalid key';
+  end if;
+  insert into public.b1_saves (key_hash, data, updated_at)
+  values (p_key, p_data, now())
+  on conflict (key_hash)
+  do update set data = excluded.data, updated_at = now();
+end;
+$$;
+
+create or replace function public.load_b1_progress(p_key text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  res jsonb;
+begin
+  select jsonb_build_object('data', data, 'updated_at', updated_at)
+    into res
+    from public.b1_saves
+   where key_hash = p_key;
+  return res;
+end;
+$$;
+
+grant execute on function public.save_b1_progress(text, jsonb) to anon, authenticated;
+grant execute on function public.load_b1_progress(text) to anon, authenticated;`;
 
     // Fast lookup map
     const BY_ID = new Map();
@@ -1914,23 +2395,151 @@
             </div>
           </section>
 
-          <!-- Backup & Reset -->
+          <!-- Local DB (IndexedDB) Auto & Manual Saves -->
           <section class="surface-card rounded-2xl p-4 space-y-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="text-xs text-[var(--muted-foreground)]">学習データは自動保存されます（別端末への移行・退避用バックアップ）</div>
-              <div class="flex flex-wrap gap-2">
-                <button id="btn-backup-text" class="btn-press px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-medium">コピー / 貼付</button>
-                <button id="btn-export" class="btn-press px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-xs font-medium">保存(JSON)</button>
-                <label class="btn-press px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-xs font-medium cursor-pointer">
-                  復元<input id="inp-import" type="file" accept="application/json,.json" class="hidden" />
-                </label>
-                <button id="btn-reset" class="btn-press px-3 py-1.5 rounded-lg border border-rose-500/35 text-rose-600 dark:text-rose-400 text-xs font-medium">リセット</button>
+              <div>
+                <h3 class="text-sm font-bold flex items-center gap-1.5">💾 端末DBセーブ（自動＋手動）</h3>
+                <div class="text-xs text-[var(--muted-foreground)] mt-0.5">
+                  自動セーブ: <strong>ON</strong>（IndexedDB） · 最終保存 <span class="tabular font-medium text-[var(--foreground)]">${fmtDateTime(lastLocalSavedAt)}</span>
+                </div>
               </div>
+              <span class="px-2 py-0.5 rounded-full text-xs border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-medium">${dbReady ? 'DB接続済' : '保存準備中'}</span>
             </div>
-            <div class="text-xs text-[var(--muted-foreground)]">
-              ※ プレビュー画面内では「保存(JSON)」のダウンロードが制限される場合があります。確実に保存したいときは <strong>「コピー / 貼付」</strong> を使ってメモ帳等に保存してください。
-            </div>
+
+            <form id="form-manual-snap" class="flex gap-2">
+              <input id="inp-snap-name" type="text" maxlength="40" placeholder="セーブ名（省略可・例: 試験1週間前）"
+                class="flex-1 min-w-0 px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--content)] text-xs sm:text-sm focus:outline-none focus:border-[var(--primary)]" />
+              <button type="submit" class="btn-press px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold shrink-0 whitespace-nowrap">＋ 手動セーブ</button>
+            </form>
+
+            ${snapshotsCache.length ? `
+              <div class="divide-y divide-[var(--border)] border border-[var(--border)] rounded-xl overflow-hidden">
+                ${snapshotsCache.slice(0, 12).map(s => {
+                  const sum = s.summary || { cards: 0, mastered: 0, streak: 0 };
+                  const badge = s.type === 'auto'
+                    ? `<span class="px-1.5 py-0.5 rounded text-[11px] bg-[var(--content)] border border-[var(--border)] text-[var(--muted-foreground)] shrink-0">自動</span>`
+                    : `<span class="px-1.5 py-0.5 rounded text-[11px] bg-blue-500/10 border border-blue-500/30 text-blue-700 dark:text-blue-300 shrink-0">手動</span>`;
+                  return `
+                    <div class="px-3 py-2.5 bg-[var(--card)] flex items-center justify-between gap-2">
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-1.5 min-w-0">
+                          ${badge}
+                          <span class="text-xs sm:text-sm font-semibold truncate">${esc(s.name)}</span>
+                        </div>
+                        <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">
+                          ${fmtDateTime(s.createdAt)} · 記録 ${sum.cards}語 · 定着 ${sum.mastered}語 · 連続 ${sum.streak}日
+                        </div>
+                      </div>
+                      <div class="flex items-center gap-1.5 shrink-0">
+                        <button data-restore-snap="${s.id}" class="snap-restore btn-press px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--content)] text-xs font-medium hover:border-[var(--primary)]">復元</button>
+                        <button data-del-snap="${s.id}" class="snap-del btn-press px-2 py-1 rounded-lg text-xs text-[var(--muted-foreground)] hover:text-rose-600 dark:hover:text-rose-400" title="削除">✕</button>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            ` : `
+              <div class="text-xs text-[var(--muted-foreground)] rounded-xl border border-dashed border-[var(--border)] px-3 py-3 text-center">
+                まだ手動セーブはありません。「＋ 手動セーブ」や画面右上の「保存」を押すとここに履歴が残ります。
+              </div>
+            `}
           </section>
+
+          <!-- Optional Cloud DB (Supabase) -->
+          <section class="surface-card rounded-2xl p-4 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-bold flex items-center gap-1.5">☁ クラウドDB同期（Supabase・任意）</h3>
+                <div class="text-xs text-[var(--muted-foreground)] mt-0.5">
+                  ${isCloudConfigured()
+                    ? `接続済み · 最終同期 <span class="tabular font-medium text-[var(--foreground)]">${cloudCfg.lastCloudAt ? fmtDateTime(cloudCfg.lastCloudAt) : 'まだ同期されていません'}</span>`
+                    : 'スマホとPCで進捗を自動同期したいときに設定（登録無料）'}
+                </div>
+              </div>
+              <span class="px-2 py-0.5 rounded-full text-xs font-medium border ${isCloudConfigured() ? 'border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300' : 'border-[var(--border)] bg-[var(--content)] text-[var(--muted-foreground)]'}">
+                ${isCloudConfigured() ? '接続中' : '未接続'}
+              </span>
+            </div>
+
+            ${cloudPendingNewer ? `
+              <div class="rounded-xl border border-blue-500/40 bg-blue-500/10 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs">
+                  <strong class="text-blue-700 dark:text-blue-300">クラウドに新しいデータがあります</strong>
+                  <div class="text-[var(--muted-foreground)] tabular mt-0.5">${fmtDateTime(cloudPendingNewer.updatedAt)} · 記録 ${cloudPendingNewer.summary.cards}語 · 定着 ${cloudPendingNewer.summary.mastered}語</div>
+                </div>
+                <button id="btn-cloud-pull-banner" class="btn-press px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold shrink-0">読み込む</button>
+              </div>
+            ` : ''}
+
+            ${isCloudConfigured() && !cloudEditOpen ? `
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="btn-cloud-push" class="btn-press px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold">☁ クラウドに保存</button>
+                <button id="btn-cloud-pull" class="btn-press px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-xs font-medium">クラウドから読込</button>
+                <label class="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] cursor-pointer">
+                  <input id="opt-cloud-auto" type="checkbox" class="accent-[var(--primary)]" ${cloudCfg.autoSync ? 'checked' : ''} />
+                  自動同期
+                </label>
+                <button id="btn-cloud-edit" class="btn-press px-2.5 py-1.5 rounded-lg text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)]">設定</button>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)]">
+                同期ID: <code class="px-1.5 py-0.5 rounded bg-[var(--content)] border border-[var(--border)] font-mono">${esc(cloudCfg.syncId)}</code>
+                （別端末にも同じ3項目を入力すると同期できます）
+              </div>
+            ` : `
+              <form id="form-cloud-cfg" class="space-y-2.5 pt-1">
+                <div>
+                  <label class="block text-xs text-[var(--muted-foreground)] mb-1">Supabase Project URL</label>
+                  <input id="cfg-sb-url" type="url" placeholder="https://xxxxxxxxxxxx.supabase.co" value="${esc(cloudCfg.url)}"
+                    class="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--content)] text-xs font-mono focus:outline-none focus:border-[var(--primary)]" />
+                </div>
+                <div>
+                  <label class="block text-xs text-[var(--muted-foreground)] mb-1">Anon Public Key</label>
+                  <input id="cfg-sb-key" type="password" placeholder="eyJhbGciOi..." value="${esc(cloudCfg.anonKey)}"
+                    class="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--content)] text-xs font-mono focus:outline-none focus:border-[var(--primary)]" />
+                </div>
+                <div>
+                  <div class="flex items-center justify-between mb-1">
+                    <label class="text-xs text-[var(--muted-foreground)]">同期ID（秘密の合い言葉・8文字以上）</label>
+                    <button type="button" id="btn-gen-syncid" class="text-xs text-[var(--link)] hover:underline">ランダム生成</button>
+                  </div>
+                  <input id="cfg-sb-syncid" type="text" placeholder="例: b1-my-secret-2026" value="${esc(cloudCfg.syncId)}"
+                    class="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--content)] text-xs font-mono focus:outline-none focus:border-[var(--primary)]" />
+                </div>
+                <div class="flex flex-wrap gap-2 pt-0.5">
+                  <button type="submit" class="btn-press px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold">接続テスト & 保存</button>
+                  ${isCloudConfigured() ? `
+                    <button type="button" id="btn-cloud-cancel" class="btn-press px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--content)] text-xs">キャンセル</button>
+                    <button type="button" id="btn-cloud-disconnect" class="btn-press px-3 py-2 rounded-xl border border-rose-500/35 text-rose-600 dark:text-rose-400 text-xs">接続解除</button>
+                  ` : ''}
+                </div>
+              </form>
+
+              <details class="rounded-xl border border-[var(--border)] bg-[var(--content)] px-3 py-2 text-xs">
+                <summary class="cursor-pointer font-medium select-none">無料Supabaseのセットアップ手順（2分・SQLコピー付き）</summary>
+                <ol class="list-decimal list-inside space-y-1 text-[var(--muted-foreground)] mt-2 leading-relaxed">
+                  <li><a href="https://supabase.com/" target="_blank" rel="noopener" class="text-[var(--link)] hover:underline">supabase.com</a> で無料プロジェクトを作成</li>
+                  <li>左メニュー <strong>SQL Editor</strong> に下のSQLを貼り付けて <strong>Run</strong></li>
+                  <li><strong>Project Settings → API</strong> から <strong>Project URL</strong> と <strong>anon public</strong> キーを上に貼り付け</li>
+                  <li><strong>同期ID</strong> を「ランダム生成」して <strong>「接続テスト &amp; 保存」</strong>（別端末でも同じ同期IDを入力）</li>
+                </ol>
+                <button type="button" id="btn-copy-sql" class="btn-press mt-2.5 px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] text-xs font-medium">📋 セットアップSQLをコピー</button>
+              </details>
+            `}
+          </section>
+
+          <!-- Legacy JSON Backup & Reset -->
+          <details class="surface-card rounded-2xl px-4 py-3 text-xs">
+            <summary class="cursor-pointer font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] select-none">その他のデータ操作（JSONファイル / コピー・貼付 / リセット）</summary>
+            <div class="flex flex-wrap gap-2 mt-3 pt-3 border-t border-[var(--border)]">
+              <button id="btn-export" class="btn-press px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-xs font-medium">保存(JSON)</button>
+              <label class="btn-press px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-xs font-medium cursor-pointer">
+                復元(JSON)<input id="inp-import" type="file" accept="application/json,.json" class="hidden" />
+              </label>
+              <button id="btn-backup-text" class="btn-press px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-xs font-medium">コピー / 貼付</button>
+              <button id="btn-reset" class="btn-press px-3 py-1.5 rounded-lg border border-rose-500/35 text-rose-600 dark:text-rose-400 text-xs font-medium ml-auto">データリセット</button>
+            </div>
+          </details>
         </div>
       `;
 
@@ -1942,6 +2551,107 @@
         };
       });
 
+      // Local DB manual snapshot handlers
+      root.querySelector('#form-manual-snap').onsubmit = async (e) => {
+        e.preventDefault();
+        const nameEl = root.querySelector('#inp-snap-name');
+        const label = (nameEl.value || '').trim();
+        await manualSave(label);
+      };
+      root.querySelectorAll('.snap-restore').forEach(b => {
+        b.onclick = () => {
+          if (!confirm('この時点のセーブデータに復元しますか？')) return;
+          restoreSnapshot(+b.dataset.restoreSnap);
+        };
+      });
+      root.querySelectorAll('.snap-del').forEach(b => {
+        b.onclick = () => {
+          if (!confirm('このセーブ履歴を削除しますか？')) return;
+          deleteSnapshot(+b.dataset.delSnap);
+        };
+      });
+
+      // Cloud DB handlers
+      const pullBannerBtn = root.querySelector('#btn-cloud-pull-banner');
+      if (pullBannerBtn) pullBannerBtn.onclick = () => pullFromCloud(false);
+      const pushBtn = root.querySelector('#btn-cloud-push');
+      if (pushBtn) pushBtn.onclick = () => pushToCloud(false);
+      const pullBtn = root.querySelector('#btn-cloud-pull');
+      if (pullBtn) pullBtn.onclick = () => pullFromCloud(false);
+      const autoSyncEl = root.querySelector('#opt-cloud-auto');
+      if (autoSyncEl) autoSyncEl.onchange = () => {
+        cloudCfg.autoSync = autoSyncEl.checked;
+        saveCloudCfg();
+        toast(cloudCfg.autoSync ? 'クラウド自動同期 ON' : 'クラウド自動同期 OFF');
+      };
+      const editCloudBtn = root.querySelector('#btn-cloud-edit');
+      if (editCloudBtn) editCloudBtn.onclick = () => { cloudEditOpen = true; render(); };
+      const cancelCloudBtn = root.querySelector('#btn-cloud-cancel');
+      if (cancelCloudBtn) cancelCloudBtn.onclick = () => { cloudEditOpen = false; render(); };
+      const disconnBtn = root.querySelector('#btn-cloud-disconnect');
+      if (disconnBtn) disconnBtn.onclick = () => {
+        if (!confirm('クラウドDBとの接続設定を解除しますか？（端末DBのデータは残ります）')) return;
+        cloudCfg = { url: '', anonKey: '', syncId: '', autoSync: true, lastCloudAt: 0 };
+        cloudPendingNewer = null;
+        cloudEditOpen = false;
+        saveCloudCfg();
+        updateSaveBadge('saved');
+        render();
+        toast('クラウド接続を解除しました');
+      };
+      const genBtn = root.querySelector('#btn-gen-syncid');
+      if (genBtn) genBtn.onclick = () => {
+        root.querySelector('#cfg-sb-syncid').value = genSyncId();
+      };
+      const sqlBtn = root.querySelector('#btn-copy-sql');
+      if (sqlBtn) sqlBtn.onclick = async () => {
+        let copied = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
+            copied = true;
+          }
+        } catch (e) {}
+        if (!copied) {
+          const ta = document.createElement('textarea');
+          ta.value = SUPABASE_SETUP_SQL;
+          document.body.appendChild(ta);
+          ta.select();
+          try { copied = document.execCommand('copy'); } catch (e) {}
+          ta.remove();
+        }
+        toast(copied ? 'セットアップSQLをコピーしました！' : 'コピーに失敗しました');
+      };
+      const cfgForm = root.querySelector('#form-cloud-cfg');
+      if (cfgForm) cfgForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const url = (root.querySelector('#cfg-sb-url').value || '').trim().replace(/\/+$/, '');
+        const anonKey = (root.querySelector('#cfg-sb-key').value || '').trim();
+        const syncId = (root.querySelector('#cfg-sb-syncid').value || '').trim();
+        if (!/^https:\/\//i.test(url)) { toast('Project URL は https:// から入力してください'); return; }
+        if (anonKey.length < 20) { toast('Anon Public Key を確認してください'); return; }
+        if (syncId.length < 8) { toast('同期IDは8文字以上にしてください'); return; }
+        cloudCfg = { ...cloudCfg, url, anonKey, syncId };
+        saveCloudCfg();
+        toast('クラウドDBに接続確認中...');
+        try {
+          const keyHash = await sha256Hex(syncId);
+          const remote = await supabaseRpc('load_b1_progress', { p_key: keyHash });
+          cloudEditOpen = false;
+          if (remote && remote.data && typeof remote.data.cards === 'object') {
+            toast('✓ 接続成功！クラウドに既存データが見つかりました');
+            await pullFromCloud(false);
+          } else {
+            const okPush = await pushToCloud(true);
+            toast(okPush ? '✓ 接続成功！現在の記録をクラウドDBに保存しました' : '接続できましたが初回保存に失敗しました');
+          }
+          render();
+        } catch (err) {
+          toast(`接続エラー: ${err.message}`);
+        }
+      };
+
+      // Legacy JSON Backup & Reset
       root.querySelector('#btn-backup-text').onclick = () => openBackupModal();
 
       root.querySelector('#btn-export').onclick = () => {
@@ -1975,13 +2685,18 @@
         e.target.value = '';
       };
 
-      root.querySelector('#btn-reset').onclick = () => {
-        if (!confirm('学習履歴・お気に入り・メモをすべて消去します。よろしいですか？')) return;
+      root.querySelector('#btn-reset').onclick = async () => {
+        if (!confirm('端末の学習履歴・お気に入り・メモをすべて消去します。よろしいですか？（手動セーブ履歴は残ります）')) return;
+        if (Object.keys(state.cards || {}).length > 0) {
+          await createSnapshot('auto', `リセット前バックアップ ${fmtDateTime(Date.now())}`).catch(() => {});
+        }
         localStorage.removeItem(STORE_KEY);
+        localStorage.removeItem(STORE_KEY + '_at');
         state = loadState();
+        await flushLocalSave();
         updateHeaderStats();
         render();
-        toast('データをリセットしました');
+        toast('データをリセットしました（復元は端末DB履歴からできます）');
       };
     }
 
@@ -2086,6 +2801,8 @@
       };
     }
     document.getElementById('btn-logo').onclick = () => { session = null; setTab('home'); };
+    const manualSaveBtn = document.getElementById('btn-manual-save');
+    if (manualSaveBtn) manualSaveBtn.onclick = () => manualSave();
     document.getElementById('btn-sound').onclick = () => {
       state.sound = !state.sound;
       saveState();
@@ -2094,6 +2811,25 @@
     };
     document.querySelectorAll('.nav-tab').forEach(btn => {
       btn.onclick = () => { session = null; setTab(btn.dataset.tab); };
+    });
+
+    // Ensure pending auto-saves flush before tab closes or switches
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden' && saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+        flushLocalSave();
+      }
+    });
+    window.addEventListener('beforeunload', () => {
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+        try {
+          localStorage.setItem(STORE_KEY, JSON.stringify(state));
+          localStorage.setItem(STORE_KEY + '_at', String(Date.now()));
+        } catch (e) {}
+      }
     });
 
     document.addEventListener('keydown', (e) => {
@@ -2138,7 +2874,9 @@
     if ('speechSynthesis' in window) window.speechSynthesis.getVoices();
 
     updateHeaderStats();
+    updateSaveBadge(isCloudConfigured() && cloudCfg.lastCloudAt ? 'cloud_saved' : 'saved');
     setTab('home');
+    initDbAndSync();
   })();
   </script>
 </body>
